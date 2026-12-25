@@ -49,12 +49,14 @@ class Answer(BaseModel):
     action: Literal["answer"]
     answer: str = Field(min_length=1, max_length=2200)
     spoken_summary: Optional[str] = Field(default=None, max_length=1500)
+    rewritten_query: Optional[str] = Field(default=None, max_length=1000)
     results: list[int] = Field(min_length=1, max_length=MAX_QUERIES)
 
 
 class Gap(BaseModel):
     action: Literal["clarify", "unavailable"]
     message: str = Field(min_length=1, max_length=500)
+    rewritten_query: Optional[str] = Field(default=None, max_length=1000)
 
 
 Decision = TypeAdapter(Union[TeamOvers, EntryRuns, Read, Answer, Gap])
@@ -147,9 +149,13 @@ combined seasons, or a single innings record. Do not discard parts of a question
 
 
 VOICE_INSTRUCTIONS = """
-Voice mode is active. When returning the answer action, ALWAYS include a dedicated
-"spoken_summary" field alongside "answer":
-{"action":"answer","answer":"...","spoken_summary":"...","results":[1]}
+Voice mode is active. Resolve any follow-up pronouns (he, his, she, her, they, that team,
+that season) or elliptical questions against previous_turns before querying.
+When returning the answer, clarify, or unavailable action, ALWAYS include:
+1. "rewritten_query": the standalone, self-contained cricket question with pronouns and
+   season/competition context explicitly resolved (or the user's question unchanged if already standalone).
+2. For the answer action, a dedicated "spoken_summary" field alongside "answer":
+{"action":"answer","rewritten_query":"...","answer":"...","spoken_summary":"...","results":[1]}
 Strict TTS rules for spoken_summary:
 - Maximum 2 to 3 concise, natural spoken sentences.
 - Zero Markdown: never use *, **, #, |, backticks, bullet points, or pipe tables.
@@ -282,8 +288,14 @@ def decide(messages):
         response = llm_service.llm.invoke(messages)
     raw = response.text().strip()
     if raw.startswith("```"):
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
-    return Decision.validate_json(raw)
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
+    try:
+        return Decision.validate_json(raw)
+    except ValidationError:
+        start, end = raw.find("{"), raw.rfind("}")
+        if 0 <= start < end:
+            return Decision.validate_json(raw[start : end + 1])
+        raise
 
 
 def lookup_rows(lookup):
@@ -382,28 +394,46 @@ def analyze(question, history=()):
     raise HTTPException(502, "I couldn't verify that comparison. Try narrowing the period or competition.")
 
 
+def _resolve_rewritten(
+    candidate: Optional[str],
+    raw_query: str,
+    turns: Sequence[SessionTurn],
+) -> str:
+    cleaned = (candidate or "").strip().strip("\"'").strip()
+    if cleaned and (not turns or cleaned.lower() != raw_query.strip().lower()):
+        return cleaned
+    if not turns:
+        return raw_query.strip()
+    return rewrite_query(raw_query, turns)
+
+
 def analyze_voice(query: str, turns: Sequence[SessionTurn] = ()) -> VoiceAnalysisResult:
     dates = coverage_dates()
-    rewritten = rewrite_query(query, turns)
+    stripped_query = query.strip()
     chat_history = [turn.to_chat_turn() for turn in turns]
 
     if "IPL" in dates.get("deliveries", {}):
-        plan = direct_plan(rewritten, chat_history)
+        plan = direct_plan(stripped_query, chat_history)
         if plan:
             ipl_latest_year = int(dates["deliveries"]["IPL"]["latest"][:4])
             if all(season <= ipl_latest_year for season in plan.seasons):
                 direct_resp = team_totals(plan, dates)
+                rewritten_direct = (
+                    stripped_query
+                    if not turns
+                    else f"IPL {', '.join(str(s) for s in plan.seasons)} over {plan.first_over} team runs ({plan.extremes})"
+                )
                 return VoiceAnalysisResult(
                     status="ok",
-                    rewritten_query=rewritten,
+                    rewritten_query=rewritten_direct,
                     spoken_summary=sanitize_spoken_summary(direct_resp.natural_language_answer),
                     raw_rows=direct_resp.raw_data,
                     sql_executed=direct_resp.sql_executed,
                 )
 
     context = {
-        "previous_turns": [turn.model_dump() for turn in chat_history],
-        "question": rewritten,
+        "previous_turns": [turn.to_context_dict() for turn in turns],
+        "question": stripped_query,
     }
     messages = [
         SystemMessage(content=system_prompt(dates, voice_mode=True)),
@@ -419,9 +449,10 @@ def analyze_voice(query: str, turns: Sequence[SessionTurn] = ()) -> VoiceAnalysi
             messages.append(HumanMessage(content="Use one of the specified JSON actions with all required fields."))
             continue
         if isinstance(decision, Gap):
+            resolved_q = (decision.rewritten_query or "").strip() or stripped_query
             return VoiceAnalysisResult(
                 status=decision.action,
-                rewritten_query=rewritten,
+                rewritten_query=resolved_q,
                 spoken_summary=sanitize_spoken_summary(decision.message),
                 raw_rows=[],
                 sql_executed="",
@@ -431,9 +462,10 @@ def analyze_voice(query: str, turns: Sequence[SessionTurn] = ()) -> VoiceAnalysi
             if isinstance(decision, Answer):
                 finished = finish(decision, steps)
                 spoken = sanitize_spoken_summary(decision.spoken_summary or finished.natural_language_answer)
+                resolved_q = _resolve_rewritten(decision.rewritten_query, stripped_query, turns)
                 return VoiceAnalysisResult(
                     status="ok",
-                    rewritten_query=rewritten,
+                    rewritten_query=resolved_q,
                     spoken_summary=spoken,
                     raw_rows=finished.raw_data,
                     sql_executed=finished.sql_executed,
@@ -450,7 +482,7 @@ def analyze_voice(query: str, turns: Sequence[SessionTurn] = ()) -> VoiceAnalysi
             feedback += (
                 "\nCheck every part of the latest question against these observations. "
                 "Do not repeat completed lookups. If any part needs extra evidence, fetch it. "
-                "Otherwise use the answer action now and include both answer and a TTS-safe spoken_summary. "
+                "Otherwise use the answer action now and include rewritten_query, answer, and a TTS-safe spoken_summary. "
                 "State both extremes and innings counts when requested. Runs are totals, "
                 "average_runs is per qualifying innings."
             )
