@@ -1,23 +1,38 @@
 """Plan against available sources, collect evidence, then answer in cricket terms."""
+from dataclasses import dataclass
 import json
+import logging
 import re
 import sqlite3
-from typing import Literal, Union
+from typing import Literal, Optional, Sequence, Union
 
 from fastapi import HTTPException
 from google.api_core.exceptions import DeadlineExceeded, InternalServerError, ServiceUnavailable
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
+from app.config import settings
 from app.database import coverage_dates, execute_sql
 from app.schemas import QueryResponse, QueryStep
 from app.services.llm_service import llm_service, load_schema
 from app.services.rankings import EntryRuns, TeamOvers
 from app.services.over_questions import direct_plan, team_totals
+from app.services.session_store import SessionTurn
+
+logger = logging.getLogger(__name__)
 
 MAX_QUERIES = 8
 MAX_BATCHES = 3
 MAX_EVIDENCE = 24000
+
+
+@dataclass
+class VoiceAnalysisResult:
+    status: Literal["ok", "clarify", "unavailable"]
+    rewritten_query: str
+    spoken_summary: str
+    raw_rows: list[dict]
+    sql_executed: str
 
 
 class Lookup(BaseModel):
@@ -33,6 +48,7 @@ class Read(BaseModel):
 class Answer(BaseModel):
     action: Literal["answer"]
     answer: str = Field(min_length=1, max_length=2200)
+    spoken_summary: Optional[str] = Field(default=None, max_length=1500)
     results: list[int] = Field(min_length=1, max_length=MAX_QUERIES)
 
 
@@ -130,15 +146,133 @@ combined seasons, or a single innings record. Do not discard parts of a question
 """
 
 
-def system_prompt(dates):
-    parts = [INSTRUCTIONS, load_schema(), "Recorded coverage: " + json.dumps(dates)]
+VOICE_INSTRUCTIONS = """
+Voice mode is active. When returning the answer action, ALWAYS include a dedicated
+"spoken_summary" field alongside "answer":
+{"action":"answer","answer":"...","spoken_summary":"...","results":[1]}
+Strict TTS rules for spoken_summary:
+- Maximum 2 to 3 concise, natural spoken sentences.
+- Zero Markdown: never use *, **, #, |, backticks, bullet points, or pipe tables.
+- Round decimals to 1 or 2 decimal places (e.g., 54.08, never 54.0833333).
+- Spell out cricket stat abbreviations naturally (say "strike rate" instead of "SR",
+  "batting average" instead of "Avg", "economy rate" instead of "Econ").
+- Lead directly with names and key numbers so it sounds natural read aloud.
+"""
+
+REWRITE_INSTRUCTIONS = """
+Rewrite the latest user cricket question into a single standalone, self-contained question
+using recent conversation turns only to resolve pronouns (he, his, she, her, they, their,
+that team, that season) and elliptical follow-ups (e.g., "What about in Tests?",
+"What was his strike rate?").
+If the latest question is already self-contained or starts a new topic, return it unchanged.
+Preserve any relative time words (like "yesterday", "today", "last night") verbatim.
+Do not answer the question. Return ONLY the rewritten question as one plain-text line with
+no quotes and no Markdown.
+"""
+
+_ABBREV_PATTERNS = (
+    (re.compile(r"\bSR\b"), "strike rate"),
+    (re.compile(r"\bEcon\.?\b"), "economy rate"),
+    (re.compile(r"\bAvg\.?\b"), "average"),
+    (re.compile(r"\bWkts\.?\b"), "wickets"),
+)
+
+
+def _format_long_decimal(match: re.Match) -> str:
+    formatted = f"{float(match.group(1)):.2f}".rstrip("0").rstrip(".")
+    return formatted
+
+
+def sanitize_spoken_summary(text: str) -> str:
+    """Guarantee TTS-safe plain speech: no Markdown, no tables, rounded decimals."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    lines = []
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if re.fullmatch(r"\|?[\s:\-|]+\|?", line):
+            continue
+        line = re.sub(r"^#{1,6}\s*", "", line)
+        line = re.sub(r"^(?:[-*•+]|\d+[.)])\s+", "", line)
+        line = line.replace("|", ", ")
+        line = re.sub(r"[*_`~#]+", "", line)
+        line = re.sub(r"(?:\s*,\s*)+", ", ", line)
+        line = re.sub(r"\s+", " ", line).strip(" ,")
+        if line:
+            lines.append(line)
+    joined_parts = []
+    for idx, line in enumerate(lines):
+        if idx < len(lines) - 1 and line[-1] not in ".!?":
+            joined_parts.append(line + ".")
+        else:
+            joined_parts.append(line)
+    result = " ".join(joined_parts)
+    result = re.sub(r"\b(\d+\.\d{3,})\b", _format_long_decimal, result)
+    for pattern, replacement in _ABBREV_PATTERNS:
+        result = pattern.sub(replacement, result)
+    result = re.sub(r"\s+", " ", result).strip()
+    return result
+
+
+def cutoff_guardrail() -> str:
+    cutoff = settings.DB_CUTOFF_DATE
+    return (
+        f"Database freshness cutoff: Your cricket database contains historical match data up to {cutoff} "
+        f"(and source-specific latest dates listed in Recorded coverage below). "
+        f"If the user asks about live matches, ongoing games, recent matches ('today', 'yesterday', "
+        f"'last night', 'this week'), or any matches, tournaments, seasons, or stats after {cutoff}, "
+        f"do NOT run queries and do NOT fabricate numbers. Immediately return "
+        f'{{"action":"unavailable","message":"My cricket database currently covers historical match data '
+        f'through {cutoff}, so I do not have stats for matches after that date."}}'
+    )
+
+
+def system_prompt(dates, voice_mode: bool = False):
+    parts = [
+        INSTRUCTIONS,
+        cutoff_guardrail(),
+        load_schema(),
+        "Recorded coverage: " + json.dumps(dates),
+    ]
     if dates.get("entries"):
         parts.append(ENTRY_GUIDE)
     if dates.get("deliveries"):
         parts.append(DELIVERY_GUIDE)
     else:
         parts.append("No deliveries or over splits available. Scorecards cannot supply these.")
+    if voice_mode:
+        parts.append(VOICE_INSTRUCTIONS)
     return "\n".join(parts)
+
+
+def rewrite_query(query: str, turns: Sequence[SessionTurn]) -> str:
+    stripped = query.strip()
+    if not turns:
+        return stripped
+    payload = {
+        "recent_turns": [turn.to_context_dict() for turn in turns],
+        "latest_question": stripped,
+    }
+    messages = [
+        SystemMessage(content=REWRITE_INSTRUCTIONS),
+        HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
+    ]
+    try:
+        try:
+            response = llm_service.llm.invoke(messages)
+        except (ServiceUnavailable, DeadlineExceeded, InternalServerError):
+            response = llm_service.llm.invoke(messages)
+        rewritten = response.text().strip()
+        if rewritten.startswith("```"):
+            rewritten = re.sub(r"^```(?:\w+)?\s*|\s*```$", "", rewritten, flags=re.I).strip()
+        rewritten = rewritten.strip("\"'").strip()
+        return rewritten or stripped
+    except Exception as exc:
+        logger.warning("Query rewrite failed (%s); falling back to raw query", type(exc).__name__)
+        return stripped
 
 
 def decide(messages):
@@ -241,6 +375,84 @@ def analyze(question, history=()):
                 "Otherwise use the answer action now. State both extremes and innings counts when "
                 "requested. Runs are totals, average_runs is per qualifying innings. "
                 "For comparisons, show each requested season or format on its own short line."
+            )
+        except ValueError as exc:
+            feedback = str(exc)
+        messages.append(HumanMessage(content=feedback))
+    raise HTTPException(502, "I couldn't verify that comparison. Try narrowing the period or competition.")
+
+
+def analyze_voice(query: str, turns: Sequence[SessionTurn] = ()) -> VoiceAnalysisResult:
+    dates = coverage_dates()
+    rewritten = rewrite_query(query, turns)
+    chat_history = [turn.to_chat_turn() for turn in turns]
+
+    if "IPL" in dates.get("deliveries", {}):
+        plan = direct_plan(rewritten, chat_history)
+        if plan:
+            ipl_latest_year = int(dates["deliveries"]["IPL"]["latest"][:4])
+            if all(season <= ipl_latest_year for season in plan.seasons):
+                direct_resp = team_totals(plan, dates)
+                return VoiceAnalysisResult(
+                    status="ok",
+                    rewritten_query=rewritten,
+                    spoken_summary=sanitize_spoken_summary(direct_resp.natural_language_answer),
+                    raw_rows=direct_resp.raw_data,
+                    sql_executed=direct_resp.sql_executed,
+                )
+
+    context = {
+        "previous_turns": [turn.model_dump() for turn in chat_history],
+        "question": rewritten,
+    }
+    messages = [
+        SystemMessage(content=system_prompt(dates, voice_mode=True)),
+        HumanMessage(content=json.dumps(context, ensure_ascii=False)),
+    ]
+    steps = []
+    remaining = MAX_QUERIES
+    batches = 0
+    for _ in range(MAX_BATCHES + 2):
+        try:
+            decision = decide(messages)
+        except ValidationError:
+            messages.append(HumanMessage(content="Use one of the specified JSON actions with all required fields."))
+            continue
+        if isinstance(decision, Gap):
+            return VoiceAnalysisResult(
+                status=decision.action,
+                rewritten_query=rewritten,
+                spoken_summary=sanitize_spoken_summary(decision.message),
+                raw_rows=[],
+                sql_executed="",
+            )
+        messages.append(AIMessage(content=decision.model_dump_json()))
+        try:
+            if isinstance(decision, Answer):
+                finished = finish(decision, steps)
+                spoken = sanitize_spoken_summary(decision.spoken_summary or finished.natural_language_answer)
+                return VoiceAnalysisResult(
+                    status="ok",
+                    rewritten_query=rewritten,
+                    spoken_summary=spoken,
+                    raw_rows=finished.raw_data,
+                    sql_executed=finished.sql_executed,
+                )
+            if batches >= MAX_BATCHES or query_count(decision) > remaining:
+                raise ValueError("The batch exceeds the remaining budget. Use the evidence or explain the gap.")
+            remaining -= query_count(decision)
+            observations = collect(decision, dates, steps)
+            batches += 1
+            if batches == MAX_BATCHES:
+                remaining = 0
+            feedback = json.dumps({"observations": observations, "remaining_queries": remaining},
+                                  ensure_ascii=False)
+            feedback += (
+                "\nCheck every part of the latest question against these observations. "
+                "Do not repeat completed lookups. If any part needs extra evidence, fetch it. "
+                "Otherwise use the answer action now and include both answer and a TTS-safe spoken_summary. "
+                "State both extremes and innings counts when requested. Runs are totals, "
+                "average_runs is per qualifying innings."
             )
         except ValueError as exc:
             feedback = str(exc)

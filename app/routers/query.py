@@ -3,16 +3,31 @@ import os
 from collections import deque
 from threading import Lock
 from time import monotonic
+from uuid import uuid4
 import sqlite3
 
 from fastapi import APIRouter, HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.config import settings
 from app.database import coverage_dates, execute_sql, has_scorecards, use_sqlite
-from app.services.agent import analyze
+from app.services.agent import (
+    VoiceAnalysisResult,
+    analyze,
+    analyze_voice,
+    sanitize_spoken_summary,
+)
 from app.examples import EXAMPLES, run_example
-from app.schemas import ChatResponse, QueryRequest, QueryResponse
+from app.schemas import (
+    ChatResponse,
+    QueryRequest,
+    QueryResponse,
+    SessionDeleteResponse,
+    VoiceQueryRequest,
+    VoiceQueryResponse,
+)
 from app.services.llm_service import llm_service
+from app.services.session_store import session_store
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +110,76 @@ def chat(request: QueryRequest):
     limit_public_requests()
     result = ask_question(request)
     return ChatResponse(answer=result.natural_language_answer)
+
+
+@router.post("/voice-query", response_model=VoiceQueryResponse)
+def voice_query(request: VoiceQueryRequest):
+    limit_public_requests()
+    started = monotonic()
+    session_id = request.session_id or str(uuid4())
+    turns = session_store.get_turns(session_id)
+
+    try:
+        if use_sqlite:
+            result = analyze_voice(request.query, turns)
+        else:
+            sql_query = llm_service.generate_sql(request.query)
+            if sql_query.strip().upper().rstrip(";") == "UNSUPPORTED":
+                result = VoiceAnalysisResult(
+                    status="unavailable",
+                    rewritten_query=request.query,
+                    spoken_summary=sanitize_spoken_summary(
+                        f"My cricket database currently covers historical match data through "
+                        f"{settings.DB_CUTOFF_DATE}, so I do not have data for that request."
+                    ),
+                    raw_rows=[],
+                    sql_executed="",
+                )
+            else:
+                raw_data = execute_sql(sql_query)
+                answer = "No matching records were found."
+                if raw_data:
+                    answer = llm_service.generate_natural_answer(request.query, sql_query, raw_data)
+                result = VoiceAnalysisResult(
+                    status="ok",
+                    rewritten_query=request.query,
+                    spoken_summary=sanitize_spoken_summary(answer),
+                    raw_rows=raw_data,
+                    sql_executed=sql_query,
+                )
+    except HTTPException:
+        raise
+    except sqlite3.Error as exc:
+        raise HTTPException(503, "The cricket database is unavailable.") from exc
+    except Exception as exc:
+        logger.warning("Voice analysis failed (%s)", type(exc).__name__)
+        raise HTTPException(502, "The analysis could not finish. Please try again.") from exc
+
+    if result.status in ("ok", "clarify"):
+        session_store.append_turn(
+            session_id=session_id,
+            user_query=request.query,
+            rewritten_query=result.rewritten_query,
+            spoken_summary=result.spoken_summary,
+        )
+
+    latency_ms = int((monotonic() - started) * 1000)
+    return VoiceQueryResponse(
+        session_id=session_id,
+        status=result.status,
+        rewritten_query=result.rewritten_query,
+        spoken_summary=result.spoken_summary,
+        raw_rows=result.raw_rows,
+        sql_executed=result.sql_executed,
+        db_cutoff_date=settings.DB_CUTOFF_DATE,
+        latency_ms=latency_ms,
+    )
+
+
+@router.delete("/sessions/{session_id}", response_model=SessionDeleteResponse)
+def delete_session(session_id: str):
+    deleted = session_store.delete_session(session_id)
+    return SessionDeleteResponse(session_id=session_id, deleted=deleted)
 
 
 @router.get("/coverage")
